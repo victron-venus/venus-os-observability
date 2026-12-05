@@ -8,8 +8,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "opentelemetry-api>=1.46.1,<1.47",
     "opentelemetry-sdk>=1.46.1,<1.47",
-    "opentelemetry-exporter-prometheus>=0.66b1,<0.67b0",
-    "opentelemetry-instrumentation>=0.66b1,<0.67b0",
+    "opentelemetry-exporter-prometheus>=0.67b1,<0.68b0",
+    "opentelemetry-instrumentation>=0.67b1,<0.68b0",
     "prometheus-client>=0.20",
     "paho-mqtt>=2.0",
     "dbus-next>=0.2",
