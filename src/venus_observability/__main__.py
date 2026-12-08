@@ -139,7 +139,7 @@ def setup_telemetry(
     except BaseException:
         try:
             rollback.close()
-        except BaseException:
+        except BaseException:  # NOSONAR - cleanup must run on interrupts; error re-raised
             logger.exception("Telemetry rollback failed")
         raise
     rollback.pop_all()
@@ -194,7 +194,7 @@ class ObservabilityService:
         except BaseException:
             try:
                 self.stop()
-            except BaseException:
+            except BaseException:  # NOSONAR - cleanup must run on interrupts; error re-raised
                 logger.exception("Observability service rollback failed")
             raise
         logger.info("Observability service started")

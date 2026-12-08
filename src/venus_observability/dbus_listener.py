@@ -442,7 +442,7 @@ class VictronServiceDiscovery:
         return []
 
 
-async def create_listener(metrics: VictronMetrics) -> DBusSignalListener:
+def create_listener(metrics: VictronMetrics) -> DBusSignalListener:
     """Create and configure a D-Bus listener for known Victron services."""
     listener = DBusSignalListener(metrics)
     discovery = VictronServiceDiscovery(listener.bus)

@@ -389,10 +389,10 @@ class TestExtractHeadersFromMessage:
 
 @patch("venus_observability.dbus_listener.DBusSignalListener")
 @patch("venus_observability.dbus_listener.VictronServiceDiscovery")
-async def test_create_listener(
+def test_create_listener(
     mock_discovery_class: MagicMock, mock_listener_class: MagicMock, mock_metrics: MagicMock
 ) -> None:
-    """Test create_listener async function."""
+    """Test create_listener factory."""
     from venus_observability.dbus_listener import create_listener
 
     mock_listener = MagicMock()
@@ -406,7 +406,7 @@ async def test_create_listener(
     mock_discovery.get_known_paths.return_value = ["/Soc"]
     mock_discovery_class.return_value = mock_discovery
 
-    result = await create_listener(mock_metrics)
+    result = create_listener(mock_metrics)
 
     assert result is mock_listener
     mock_listener_class.assert_called_once_with(mock_metrics)
