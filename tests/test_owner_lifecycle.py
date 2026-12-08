@@ -440,7 +440,7 @@ def test_global_and_service_overlap_is_idempotent_and_keeps_custom_interface_sco
     bus.match.remove.assert_called_once()
 
 
-async def test_factory_listener_receives_root_batches_for_known_and_discovered_paths(
+def test_factory_listener_receives_root_batches_for_known_and_discovered_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bus = FakeBus()
@@ -451,7 +451,7 @@ async def test_factory_listener_receives_root_batches_for_known_and_discovered_p
     discovery.get_known_paths.side_effect = lambda service: ["/Soc"] if service == SERVICE else []
     monkeypatch.setattr("venus_observability.dbus_listener.dbus.SystemBus", lambda: bus)
     monkeypatch.setattr(dbus_listener, "VictronServiceDiscovery", lambda _: discovery)
-    listener = await dbus_listener.create_listener(received)
+    listener = dbus_listener.create_listener(received)
     try:
         bus.items(SERVICE, {"/Soc": 47, "/State": 8})
         bus.items(unknown, {"/CustomValue": 12, "/OtherValue": 13})

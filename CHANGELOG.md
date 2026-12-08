@@ -5,6 +5,7 @@
 ### Changed
 
 - Keep the OTLP proxy rejection fixture deterministic (#165).
+- Make the D-Bus listener factory synchronous; `create_listener()` no longer returns an awaitable.
 - keep local instruction files out of git.
 - add a navigation index for docs/.
 - add line-ending and language attributes.
