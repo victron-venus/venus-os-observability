@@ -1,16 +1,16 @@
 [project]
 name = "venus-os-observability"
-version = "0.1.6"
+version = "0.1.15"
 description = "OpenTelemetry/Prometheus observability for Venus OS - D-Bus event tracing, inverter metrics, distributed tracing"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.11"
+requires-python = ">=3.12,<3.13"
 dependencies = [
-    "opentelemetry-api>=1.28,<1.29",
-    "opentelemetry-sdk>=1.28,<1.29",
-    "opentelemetry-exporter-prometheus>=0.49b2,<0.57b0",
-    "opentelemetry-instrumentation>=0.49b0,<0.50",
-    "prometheus-client>=0.19",
+    "opentelemetry-api>=1.46.1,<1.47",
+    "opentelemetry-sdk>=1.46.1,<1.47",
+    "opentelemetry-exporter-prometheus>=0.67b1,<0.68b0",
+    "opentelemetry-instrumentation>=0.67b1,<0.68b0",
+    "prometheus-client>=0.20",
     "paho-mqtt>=2.0",
     "dbus-next>=0.2",
     "pyyaml>=6.0",
@@ -20,7 +20,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "opentelemetry-exporter-otlp-proto-grpc>=1.28,<1.29",
+    "types-atheris>=3.1.0.20260630",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.1,<1.47",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<1.47",
+    "requests>=2.34.2",
+    "cryptography>=50.0.2",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
@@ -30,16 +34,22 @@ dev = [
     "types-setuptools>=75",
 ]
 tempo = [
-    "opentelemetry-exporter-otlp-proto-grpc>=1.28,<1.29",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.1,<1.47",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<1.47",
+    "requests>=2.34.2",
+    "cryptography>=50.0.2",
 ]
 all = [
+    "requests>=2.34.2",
+    "cryptography>=50.0.2",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
     "ruff>=0.5",
     "mypy>=1.10",
     "pre-commit>=3.7",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.28,<1.29",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.1,<1.47",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<1.47",
 ]
 
 [project.scripts]
@@ -66,7 +76,7 @@ python_functions = "test_*"
 addopts = "-v --strict-markers --tb=short"
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
@@ -79,7 +89,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 warn_return_any = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
@@ -99,5 +109,12 @@ source = ["src/venus_observability"]
 omit = ["tests/*", "*/conftest.py"]
 
 [tool.coverage.report]
+# Keep the application coverage boundary when shared CI supplies --cov=.
+include = ["src/venus_observability/*"]
 exclude_lines = ["pragma: no cover", "def __repr__", "raise AssertionError", "raise NotImplementedError"]
 show_missing = true
+
+[dependency-groups]
+# Lock the complete package-building and security-tool environments.
+build = ["build==1.6.1", "setuptools==84.2.1", "wheel==0.48.0", "twine==7.0.0"]
+security = ["bandit==1.9.4"]

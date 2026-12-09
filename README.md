@@ -1,6 +1,26 @@
 # Venus OS Observability
 
-OpenTelemetry/Prometheus observability stack for Victron Venus OS — D-Bus event tracing, inverter metrics export, and distributed tracing across the MQTT → D-Bus → inverter-control pipeline.
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](docs/fuzzing.md)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15457/badge)](https://www.bestpractices.dev/projects/15457)
+
+OpenTelemetry/Prometheus observability for Victron Venus OS: D-Bus signal tracing, inverter metrics export, optional application correlation helpers, and a separate Grafana alert relay.
+
+[![Grafana dashboard layout with synthetic demonstration data; this is not live installation telemetry. Click for the original screenshot.](docs/images/app-hero.png)](docs/images/venus-demo.jpg)
+
+*Grafana dashboard layout with synthetic demonstration data; this is not live installation telemetry. Click for the original screenshot.*
+
+[Image source and regeneration](docs/images/README.md).
+
+Docs index: [docs/README.md](docs/README.md).
+
+## Python runtime
+
+Native Venus OS packages target **Python 3.12.x**. The audited Raspberry Pi 3
+running Venus OS v3.75 reports Python **3.12.13**; the [official Venus OS v3.79 manifest](https://updates.victronenergy.com/feeds/venus/release/sdk/venus-scarthgap-x86_64-arm-cortexa8hf-neon-toolchain-v3.79.target.manifest)
+also ships 3.12.13. Local development and CI use `.python-version` / Python
+3.12.13. Package metadata accepts 3.12 patch updates and rejects other minor
+versions until they have been validated. Use the firmware's system interpreter
+and its matching D-Bus/GI libraries on the device; do not replace the OS Python.
 
 <!-- ci-release-process:start -->
 ## Release process
@@ -12,34 +32,47 @@ See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and s
 
 ```mermaid
 graph LR
-    A[Victron Inverter] -->|D-Bus| B[D-Bus Signal Listener]
-    B --> C[OpenTelemetry SDK]
+    A[Venus D-Bus services] -->|ItemsChanged| B[D-Bus Signal Listener]
+    B --> C[Metrics and optional spans]
     C --> D[Prometheus Exporter :9090/metrics]
-    C --> E[OTLP Exporter → Grafana Tempo]
-    F[MQTT Broker] -->|inverter/state| B
-    G[inverter-control] -->|Commands| A
-    C -.->|Trace Context| G
+    C -->|Configured OTLP endpoint| E[Collector / Grafana Tempo]
+    D --> P[Prometheus / Grafana]
+    P -->|Configured alert webhook| R[Separate alert-mqtt-bridge]
+    R --> M[MQTT banners / SMTP / Telegram]
 ```
+
+D-Bus observations feed metrics and optional spans. Prometheus reads the metrics; configured collectors receive spans. The separate relay receives Grafana alerts and forwards notifications to MQTT and optional email/Telegram destinations. The arrows above describe observation and notification, not physical control.
 
 ## Features
 
-- **D-Bus Signal Tracing**: Capture all Victron D-Bus signals with OpenTelemetry spans
+- **D-Bus Signal Tracing**: Observe Victron `ItemsChanged` signals; record spans when tracing is configured
 - **Prometheus Metrics**: Export inverter state (SOC, power, grid, battery) as Prometheus metrics
-- **Distributed Tracing**: Correlation IDs propagated across MQTT → D-Bus → inverter-control
+- **Correlation Helpers**: Explicit MQTT/application instrumentation helpers; installing the agent does not instrument other services or propagate context across native D-Bus automatically
 - **Grafana Tempo Integration**: Visualize trace timelines in Grafana
 - **Native Venus OS Service**: Supports native supervision; offline pip installation requires wheels matching the target Python version and architecture
 
-Explicitly unavailable numeric D-Bus values, including Venus empty arrays, are
-exported as `NaN` in both metric backends. They replace the previous reading and
-do not discard other items in the same signal. A later valid zero is retained as
-zero. Text-only updates do not replace numeric measurements. This handles value
-invalidation; it does not independently detect every silent source outage.
+Explicitly unavailable numeric D-Bus values, including Venus empty arrays, remove
+the previous sample from OpenTelemetry's observable gauges. This also applies
+to the Prometheus reader attached to OpenTelemetry. The separate direct
+Prometheus gauges retain their `NaN` convention. Neither path publishes a stale
+reading or invents a zero; a later measured zero is retained as zero. Other items
+in the same signal are still processed. Text-only updates do not replace numeric
+measurements. This handles value invalidation; it does not independently detect
+every silent source outage. Alert rules for OpenTelemetry series should account
+for absent samples as unavailable data.
+
+## Deployment evidence
+
+The [verification record and acceptance checklist](docs/deployment-evidence.md)
+separate historical runtime observations from source tests and current deployment
+checks. A release does not establish that its artifact is installed or that every
+configured alert channel reaches a recipient.
 
 ## Installation
 
 ### Option 1: SetupHelper / PackageManager (Recommended)
 
-**Preferred install path on Cerbo GX / Venus OS** — same as `dbus-ev`, `dbus-evcharger`, and `inverter-control`. Requires [SetupHelper](https://github.com/kwindrem/SetupHelper) on the GX.
+**Preferred install path on Cerbo GX / Venus OS** — same as `dbus-ev` and `inverter-control`. Requires [SetupHelper](https://github.com/kwindrem/SetupHelper) on the GX.
 
 The easiest way to install is via SetupHelper PackageManager. The `setup` script is PackageManager-compatible and handles service creation, `/data/rc.local` boot persistence, and restarts.
 
@@ -129,9 +162,29 @@ internet. Repeat the bootstrap after firmware changes the Python ABI.
 
 Tracing is optional: install the `tempo` extra from a matching offline bundle
 and configure `OTEL_EXPORTER_OTLP_ENDPOINT` only when the device has headroom.
-Without it, the sampler drops spans and avoids D-Bus payload serialization;
+Without an endpoint, the sampler drops spans and avoids D-Bus payload serialization;
 metrics remain active. D-Bus string subclasses are converted to native strings
 before recorded span attributes are validated.
+
+Local plaintext gRPC remains the default. For HTTPS collectors, select
+`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and configure the collector's
+OTLP/HTTP endpoint; HTTPS gRPC is rejected because its native TLS backend does
+not enforce the required minimum certificate key strengths. See
+[OTLP transport and migration](docs/otlp-transport.md) before changing an
+existing deployment. No protocol, port or TLS configuration is changed silently.
+
+The CLI uses `subscribe_global()` to receive root (`/`) `ItemsChanged` batches
+from all Venus BusItem services. Library callers can use
+`subscribe(service, "/Soc")` or `subscribe_service(service, paths)` to select
+exact measurement paths from those same root batches; the D-Bus object path
+is not the measurement path. `create_listener()` applies this selection to the
+known or discovered paths. One bus rule per service/interface and one message
+filter avoid duplicate updates from repeated or overlapping subscriptions.
+A custom interface remains scoped to its selected service and paths, even when
+global BusItem reception is also enabled. Selection survives delayed owner
+resolution; if a connection owns several names, scoped subscriptions choose
+the first eligible name in lexical order, while global reception retains its
+existing lexical choice. Stop removes the rules, filter and queued batches.
 
 Metric labels use stable Venus service names. The exporter subscribes to
 `NameOwnerChanged` before asynchronous startup discovery, removes superseded
@@ -202,26 +255,51 @@ services:
 
 ## Alert Delivery Setup
 
-Grafana evaluates the alert rules in folder **Venus Observability** (`venus-agent-down`,
-`venus-dbus-errors`, `venus-signals-stale`). Three delivery channels:
+Configure Grafana alert rules such as `venus-agent-down`, `venus-dbus-errors` and
+`venus-signals-stale`, then route their grouped webhooks to a separately deployed
+`alert-mqtt-bridge`. The agent does not create Grafana rules, contact points or
+recipient credentials automatically.
 
-| Channel | Path | Status |
+| Channel | Path | Installation prerequisite |
 |---|---|---|
-| MQTT banners | Grafana → `alert-mqtt-bridge` → `inverter/notifications` | ✅ live |
-| Email | Grafana → `alert-mqtt-bridge` → Brevo SMTP relay (`:587`) | ✅ live 2026-08-24 |
-| Telegram | Grafana → `alert-mqtt-bridge` → Bot API (`@victronbot`) | ✅ live 2026-08-24 |
+| MQTT banners | Grafana → `alert-mqtt-bridge` → `inverter/notifications` | Broker access, contact point and dashboard consumer |
+| Email | Grafana → `alert-mqtt-bridge` → SMTP relay with STARTTLS | Relay account and verified sender/recipient configuration |
+| Telegram | Grafana → `alert-mqtt-bridge` → Bot API | Bot token and an authorized chat |
+
+These paths describe supported integrations, not a current delivery-status
+monitor. The installation notes originally recorded successful email and
+Telegram delivery on 2026-08-24; repeat firing and resolved delivery checks after
+changes. See [evidence and limits](docs/deployment-evidence.md).
 
 > **Secrets rule:** real tokens and passwords never go into this repository.
 > README examples keep `<placeholders>`; actual values live in
-> `/volume1/docker/inverter-monitoring/.env` on Synology (not a git repo) or inside
-> the Grafana database. For a local working copy use a `*.local` file — already
-> covered by `.gitignore`.
+> a protected deployment secret store or mode-600 environment file outside Git.
+> For a local working copy use a `*.local` file — already covered by `.gitignore`.
 
-### Channel 1: MQTT banners (already live)
+### Grouped delivery and query failures
 
-Source: [`alert-mqtt-bridge/`](alert-mqtt-bridge/). Container `venus-alert-bridge`
-on Synology, contact point **MQTT bridge** is the default notification receiver.
-Nothing to configure — new alert rules are delivered automatically.
+The bridge preserves Grafana webhook grouping: one email and one Telegram
+message per payload, with individual MQTT banners for independent problems.
+`DatasourceError` and `DatasourceNoData` instances from the same source and
+status become one notification naming the data source, affected checks, and
+query error. They no longer reuse the underlying rules' failure summaries.
+Recovery notifications explicitly say `Resolved`; a mixed group still includes
+both active and recovered problems.
+
+Notification routing and Prometheus endpoints are deployment-specific. Keep site
+configuration and operational evidence outside this public repository. Configure
+Grafana grouping, pending periods and reminder intervals for the installation,
+and keep query errors separate from application alerts. Do not change an error
+state to Normal merely to silence a broken monitoring pipeline.
+The bridge does not impose an additional cooldown that could hide a new incident.
+
+### Channel 1: MQTT banners
+
+Source: [`alert-mqtt-bridge/`](alert-mqtt-bridge/). Deploy the relay, configure its
+broker connection, and create a Grafana webhook contact point for it. Attach that
+contact point to the intended notification policies. Verify both firing and
+resolved messages in the dashboard; rules outside those policies are not routed
+automatically.
 
 ### Channel 2: Telegram
 
@@ -229,8 +307,8 @@ Nothing to configure — new alert rules are delivered automatically.
 
 1. In Telegram, open **@BotFather** (verified badge) and send `/newbot`.
 2. Answer two prompts:
-   - **name** — display name, anything, e.g. `Alvit Venus Alerts`
-   - **username** — must end in `bot`, e.g. `alvit_venus_alerts_bot`
+   - **name** — display name, anything, e.g. `Venus Alerts`
+   - **username** — choose an available username ending in `bot`
 3. BotFather replies with the **token**, format:
 
    ```
@@ -266,11 +344,10 @@ For a **group chat**: add the bot to the group, post one message there, then cal
 `getUpdates` again — the group's `chat.id` is negative (e.g. `-1001234567890`);
 use it as-is.
 
-#### 2.3 Wire the bridge (Synology)
+#### 2.3 Wire the bridge
 
-Grafana's Telegram integration is a silent no-op in this build, same as
-email — the bridge sends instead. Append to
-`/volume1/docker/venus-alert-bridge/envfile` (chmod 600, outside git):
+Configure Telegram delivery in the bridge environment file. Keep that file
+outside Git with mode 600:
 
 ```
 TG_BOT_TOKEN=<your-bot-token>
@@ -278,13 +355,18 @@ TG_CHAT_ID=<your-chat-id>
 ```
 
 (`TG_CHAT_ID` accepts a comma-separated list for group chats.) Then rebuild
-and recreate the container per **Channel 3 → 3.2**. Nothing else to
-configure: every firing/resolved alert goes to MQTT banners + email +
-Telegram from one webhook.
+and recreate the container per **Channel 3 → 3.2**. Each webhook group goes to
+MQTT banners plus one email/Telegram digest,
+including firing and recovery states.
 
 #### 2.5 Verify end-to-end
 
-Temporarily stop the agent on Cerbo — `venus-agent-down` fires after its `for` window:
+First use a Grafana test notification to check the configured route without
+interrupting monitoring. Confirm both the recipient and dashboard receive it;
+this tests delivery, not the agent-down rule. To test that rule during an agreed
+maintenance window, temporarily stop the agent on the intended Venus host:
+`venus-agent-down` should fire after its configured `for` window. Resume the agent
+and verify the resolved message even if delivery fails:
 
 ```bash
 ssh root@cerbo 'svc -d /service/venus-os-observability'   # pause
@@ -292,14 +374,13 @@ ssh root@cerbo 'svc -d /service/venus-os-observability'   # pause
 ssh root@cerbo 'svc -u /service/venus-os-observability'   # resume -> resolved message
 ```
 
-### Channel 3: Email via alert-mqtt-bridge + external SMTP relay (live)
+### Channel 3: Email via alert-mqtt-bridge + external SMTP relay
 
-Tested 2026-08-24: outbound port 25 is **blocked by the ISP** and PTR on a
-residential IP is unavailable, so direct delivery from a self-hosted MTA is
-impossible. Additionally, this Grafana build (12.4.2, watchtower-upgraded)
-accepts an Email contact point but delivers silently to nowhere — no SMTP
-attempt logged, no provider-side events. So email fan-out lives in the
-**bridge**, which already receives every webhook reliably:
+In the reference installation's 2026-08-24 notes, outbound port 25 was blocked,
+a usable PTR record was unavailable, and its Grafana-native email contact point
+produced no SMTP attempt or provider event. That installation used the bridge
+with an external STARTTLS relay. These are historical site observations, not a
+claim about every ISP, Grafana version or current deployment. The configured path is:
 
 ```mermaid
 flowchart LR
@@ -311,19 +392,17 @@ flowchart LR
 
 #### 3.1 Provider setup (Brevo, one-time)
 
-1. Sign up at <https://www.brevo.com> (free tier: 300 emails/day, no card).
-2. **Senders & Domains → Senders → Add sender**: use your real mailbox
-   (e.g. a gmail address) and click the confirmation link Brevo emails you.
-   This skips domain/DKIM work entirely; trade-off: mail goes out "via brevo"
-   and may land in spam until you mark it as not-spam once.
-   (Better deliverability later: verify `alvit.2560801.xyz` under Domains,
-   copy the DKIM records into your DNS zone, send from that domain.)
-3. **SMTP & API → SMTP → Create new key**: note LOGIN and SECRET KEY.
+1. Create an account at <https://www.brevo.com> or use another SMTP relay
+   that supports STARTTLS. Check the provider's current limits and requirements.
+2. Verify a sender address or a domain you control using the provider's
+   instructions. Complete any required DNS authentication before sending alerts.
+3. Create SMTP credentials and record the relay hostname, port and login in
+   the private bridge environment file.
 
-#### 3.2 Bridge configuration (Synology)
+#### 3.2 Bridge configuration
 
-Secrets live in `/volume1/docker/venus-alert-bridge/envfile` (chmod 600,
-outside any git repo):
+Create a private environment file outside the repository (mode 600). The
+following values illustrate a Brevo relay; use your provider's settings:
 
 ```
 SMTP_HOST=smtp-relay.brevo.com
@@ -336,41 +415,72 @@ SMTP_TO=<recipient@example.com>
 
 `SMTP_HOST` or `SMTP_TO` empty ⇒ email channel disabled, MQTT-only.
 
-Deploy/update the container:
+Email requires STARTTLS and a certificate valid for `SMTP_HOST`, signed by a
+trusted CA. The bridge verifies the server before sending SMTP credentials or
+the alert. A missing STARTTLS extension, untrusted certificate or hostname
+mismatch fails this delivery attempt and is logged; it never falls back to
+plaintext SMTP. If using a private CA, mount its CA bundle and set
+`SSL_CERT_FILE` to that file inside the container. Existing relays with invalid
+certificates must be corrected or given their proper CA trust before upgrading.
+
+Build from the repository root. Set `BRIDGE_ENV_FILE` to the private file,
+`GRAFANA_NETWORK` to a Docker network shared with Grafana, and `MQTT_HOST` to
+the broker reachable from that network. For an update, preserve the existing
+image/configuration, then stop and remove the old container before starting another
+with the same name. A stopped container still reserves its name.
 
 ```bash
-cd /volume1/docker/venus-alert-bridge
-sudo docker build -t venus-alert-bridge:latest .
-sudo docker rename venus-alert-bridge venus-alert-bridge-old && sudo docker stop venus-alert-bridge-old
+: "${BRIDGE_ENV_FILE:?Set the path to the private environment file}"
+: "${GRAFANA_NETWORK:?Set the Docker network shared with Grafana}"
+: "${MQTT_HOST:?Set the MQTT broker hostname}"
+sudo docker build -t venus-alert-bridge:latest ./alert-mqtt-bridge
 sudo docker run -d --name venus-alert-bridge --restart unless-stopped \
-  --network inverter-monitoring_monitoring --network-alias venus-alert-bridge \
-  -e MQTT_HOST=192.168.160.150 --env-file envfile venus-alert-bridge:latest
+  --network "$GRAFANA_NETWORK" --network-alias venus-alert-bridge \
+  -e MQTT_HOST="$MQTT_HOST" --env-file "$BRIDGE_ENV_FILE" venus-alert-bridge:latest
 ```
 
-No Email contact point in Grafana and no nested notification policies —
-the default policy stays pointed at the **MQTT bridge** webhook only.
+Configure a Grafana webhook contact point for the bridge and route the intended
+notification policies to it. This route does not need a separate Grafana Email
+contact point; it sends email through the bridge's SMTP configuration.
 
 #### 3.3 Verify
 
-1. Trigger a firing alert (stop the agent per channel 2.5).
+1. Check a test notification first; test actual firing and recovery during a
+   maintenance window as described in channel 2.5.
 2. Bridge log shows `Email sent: <alertname>`; check inbox AND spam folder.
-3. Brevo console → Transactional → Statistics shows per-message events
-   (delivered / blocked / rejected) — fastest place to diagnose rejects.
+3. Check the selected SMTP provider's delivery-events page, when available, for
+   per-message status (delivered / blocked / rejected).
 4. Optional scoring: send a test via the same relay to the address shown at
    <https://www.mail-tester.com>; aim for ≥9/10.
 
 ## Development
 
+For embedded use, `ObservabilityService.lifespan()` owns startup and shutdown.
+Stopping the service closes the Prometheus listening socket, joins its serving
+thread and shuts down both telemetry providers. Failed startup also releases
+components that were already created; repeated `stop()` calls are safe.
+
+The D-Bus listener coordinates shutdown with its startup thread and waits up to
+five seconds for that thread to exit. A slow or stuck worker raises `TimeoutError`
+instead of reporting successful shutdown; its handle is retained for a later
+`stop()` attempt. Calling `stop()` from a D-Bus callback requests exit without
+joining the callback's own thread. A listener is single-use: create a new one
+after stopping it. `run()` blocks on the same worker started by `start()` and
+does not run a second GLib loop.
+
+The public `setup_telemetry()` helper still returns `(tracer_provider,
+meter_provider)`. Direct callers must shut down both providers; shutting down the
+meter provider also closes its HTTP server. This requires `prometheus-client`
+0.20 or newer (the lock already uses 0.26). OpenTelemetry's global tracer
+registration remains once per process: HTTP cleanup does not enable repeated
+global telemetry reconfiguration.
+
 ```bash
-# Install deps
-pip install -e ".[dev]"
+# Create a locked, isolated check environment
+bash scripts/ci.sh --install
 
-# Run tests
-pytest
-
-# Lint
-ruff check src tests
-mypy src/venus_observability
+# Lint, types and tests
+bash scripts/ci.sh
 ```
 
 ## License
@@ -389,3 +499,21 @@ MIT
 **Choose mqtt-observability-opentelemetry if:** You need MQTT observability for any IoT system (industrial, home automation, custom devices).
 
 **Choose this repo if:** You are running Victron Venus OS (Cerbo GX, Raspberry Pi with Venus OS) and need D-Bus integration, inverter-specific metrics, and Venus OS native deployment.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reports, development checks and pull requests,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting and deployment trust boundaries,
+[GOVERNANCE.md](GOVERNANCE.md) for responsibilities and continuity limits,
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for participation,
+[ROADMAP.md](ROADMAP.md) for priorities,
+and the [OpenSSF evidence index](docs/openssf-evidence.md) for assessment references and remaining verification.
+
+The alert relay verifies exact certificate key sizes for SMTP STARTTLS and Telegram HTTPS.
+See [alert relay TLS policy](docs/alert-relay-tls.md) for trusted CA, proxy and migration requirements.
+
+## Release-candidate fuzzing
+
+The real correlation-context and header propagation functions receive synthetic identifiers, including Unicode and punctuation. Header extraction must preserve explicitly supplied IDs and context tokens must restore prior state. No trace exporter, D-Bus subscription or network connection starts.
+
+[RC-only fuzzing policy, local reproduction and failure handling](docs/fuzzing.md).

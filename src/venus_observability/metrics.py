@@ -5,10 +5,17 @@ Exports inverter state metrics: SOC, power, grid, battery, loads.
 """
 
 import math
+from collections.abc import Sequence
+from threading import Lock
 from typing import Any
 
-from opentelemetry.metrics import Meter
+from opentelemetry.metrics import CallbackOptions, Meter, Observation
 from prometheus_client import Counter, Gauge, Histogram
+
+# Shared protocol identifiers keep publication and update paths consistent.
+POWER_SUFFIX = "/power"
+CELL_VOLTAGE_SUFFIX = "/dc/0/voltages/cell"
+CELL_TEMPERATURE_SUFFIX = "/temperatures/cell"
 
 
 def _numeric_or_nan(value: Any) -> float:
@@ -109,6 +116,39 @@ trace_propagation_errors = Counter(
 )
 
 
+class _ObservedGauge:
+    """Export current finite samples; absent samples represent unavailable data.
+
+    Recent OpenTelemetry SDKs reject NaN instead of replacing the previous
+    synchronous gauge value. Observable gauges let us omit an unavailable series
+    without publishing stale data or a fabricated zero. Direct Prometheus gauges
+    retain their existing NaN convention.
+    """
+
+    def __init__(self, meter: Meter, *, name: str, description: str, unit: str):
+        self._samples: dict[tuple[tuple[str, Any], ...], Observation] = {}
+        self._lock = Lock()
+        self._instrument = meter.create_observable_gauge(
+            name=name, description=description, unit=unit, callbacks=[self.observe]
+        )
+
+    def observe(self, _options: CallbackOptions) -> Sequence[Observation]:
+        """Return an isolated snapshot for the SDK's collection thread."""
+        with self._lock:
+            return tuple(
+                Observation(sample.value, dict(sample.attributes or {}))
+                for sample in self._samples.values()
+            )
+
+    def set(self, value: float, attributes: dict[str, Any]) -> None:
+        with self._lock:
+            self._samples[tuple(sorted(attributes.items()))] = Observation(value, attributes)
+
+    def remove(self, attributes: dict[str, Any]) -> None:
+        with self._lock:
+            self._samples.pop(tuple(sorted(attributes.items())), None)
+
+
 class VictronMetrics:
     """Victron-specific metrics collector using OpenTelemetry Meter."""
 
@@ -117,53 +157,63 @@ class VictronMetrics:
         # Retain only active series and their latest publisher. Service suffixes
         # can collide, so service loss must not invalidate another publisher.
         self._active_gauges: dict[
-            tuple[int, tuple[tuple[str, Any], ...]], tuple[str, Any, dict[str, Any]]
+            tuple[int, tuple[tuple[str, Any], ...]], tuple[str, _ObservedGauge, dict[str, Any]]
         ] = {}
 
+        self._series_lock = Lock()
+
         # Create instruments
-        self.battery_soc = meter.create_gauge(
+        self.battery_soc = _ObservedGauge(
+            meter,
             name="victron.battery.soc",
             description="Battery state of charge percentage",
             unit="%",
         )
 
-        self.battery_power = meter.create_gauge(
+        self.battery_power = _ObservedGauge(
+            meter,
             name="victron.battery.power",
             description="Battery charge/discharge power",
             unit="W",
         )
 
-        self.pv_power = meter.create_gauge(
+        self.pv_power = _ObservedGauge(
+            meter,
             name="victron.pv.power",
             description="Total PV production",
             unit="W",
         )
 
-        self.grid_power = meter.create_gauge(
+        self.grid_power = _ObservedGauge(
+            meter,
             name="victron.grid.power",
             description="Grid import/export power",
             unit="W",
         )
 
-        self.ac_loads = meter.create_gauge(
+        self.ac_loads = _ObservedGauge(
+            meter,
             name="victron.ac.loads",
             description="AC loads consumption",
             unit="W",
         )
 
-        self.inverter_state = meter.create_gauge(
+        self.inverter_state = _ObservedGauge(
+            meter,
             name="victron.inverter.state",
             description="Inverter state machine",
             unit="1",
         )
 
-        self.cell_voltage = meter.create_gauge(
+        self.cell_voltage = _ObservedGauge(
+            meter,
             name="victron.battery.cell.voltage",
             description="Individual cell voltage",
             unit="V",
         )
 
-        self.cell_temperature = meter.create_gauge(
+        self.cell_temperature = _ObservedGauge(
+            meter,
             name="victron.battery.cell.temperature",
             description="Individual cell temperature",
             unit="Cel",
@@ -198,32 +248,34 @@ class VictronMetrics:
             self._set_gauge(self.battery_soc, value, attrs, service)
         elif path_lower == "/dc/0/power":
             self._set_gauge(self.battery_power, value, attrs, service)
-        elif path_lower.startswith("/dc/0/voltages/cell"):
-            cell_num = path_lower.replace("/dc/0/voltages/cell", "")
+        elif path_lower.startswith(CELL_VOLTAGE_SUFFIX):
+            cell_num = path_lower.replace(CELL_VOLTAGE_SUFFIX, "")
             if cell_num.isdigit():
                 attrs["cell"] = cell_num
                 self._set_gauge(self.cell_voltage, value, attrs, service)
-        elif path_lower.startswith("/temperatures/cell"):
-            cell_num = path_lower.replace("/temperatures/cell", "")
+        elif path_lower.startswith(CELL_TEMPERATURE_SUFFIX):
+            cell_num = path_lower.replace(CELL_TEMPERATURE_SUFFIX, "")
             if cell_num.isdigit():
                 attrs["cell"] = cell_num
                 self._set_gauge(self.cell_temperature, value, attrs, service)
-        elif path_lower in ("/dc/pv/power", "/yield/power") or (
-            path_lower == "/ac/power" and ".pvinverter." in service
-        ):
+        elif _is_pv_power(service, path_lower):
             self._set_gauge(self.pv_power, value, attrs, service)
         elif path_lower == "/ac/grid/power" or self._is_phase_power(path_lower, "grid"):
             attrs = dict(attrs, phase=self._phase_from_path(path))
             self._set_gauge(self.grid_power, value, attrs, service)
-        elif (
-            path_lower == "/ac/loads/power"
-            or self._is_phase_power(path_lower, "loads")
-            or (path_lower.startswith("/ac/consumption/") and path_lower.endswith("/power"))
-        ):
+        elif self._is_loads_power(path_lower):
             attrs = dict(attrs, phase=self._phase_from_path(path))
             self._set_gauge(self.ac_loads, value, attrs, service)
         elif path_lower == "/state":
             self._set_gauge(self.inverter_state, value, attrs, service)
+
+    def _is_loads_power(self, path_lower: str) -> bool:
+        """Match consumption paths while retaining overridable phase matching."""
+        return (
+            path_lower == "/ac/loads/power"
+            or self._is_phase_power(path_lower, "loads")
+            or (path_lower.startswith("/ac/consumption/") and path_lower.endswith(POWER_SUFFIX))
+        )
 
     @staticmethod
     def _phase_from_path(path: str) -> str:
@@ -234,26 +286,35 @@ class VictronMetrics:
     @staticmethod
     def _is_phase_power(path_lower: str, section: str) -> bool:
         """Match per-phase watt paths like /Ac/Grid/L1/Power."""
-        return path_lower.startswith(f"/ac/{section}/") and path_lower.endswith("/power")
+        return path_lower.startswith(f"/ac/{section}/") and path_lower.endswith(POWER_SUFFIX)
 
-    def _set_gauge(self, gauge: Any, value: Any, attributes: dict[str, Any], service: str) -> None:
-        """Publish unavailable values as NaN, including Venus empty arrays."""
+    def _set_gauge(
+        self, gauge: _ObservedGauge, value: Any, attributes: dict[str, Any], service: str
+    ) -> None:
+        """Omit unavailable values, including Venus empty arrays, from OTel."""
         # OpenTelemetry accepts primitive attributes and sequences. Freeze
         # sequences so a caller cannot change a recorded series after delivery.
         attrs = {
             key: tuple(value) if isinstance(value, list | tuple) else value
             for key, value in attributes.items()
         }
-        gauge.set(_numeric_or_nan(value), attrs)
+        number = _numeric_or_nan(value)
         key = (id(gauge), tuple(sorted(attrs.items())))
-        self._active_gauges[key] = (service, gauge, attrs)
+        with self._series_lock:
+            if math.isfinite(number):
+                gauge.set(number, attrs)
+                self._active_gauges[key] = (service, gauge, attrs)
+            else:
+                gauge.remove(attrs)
+                self._active_gauges.pop(key, None)
 
     def invalidate_service(self, service: str) -> None:
         """Invalidate only existing series last published by the lost service."""
-        for key, (publisher, gauge, attrs) in tuple(self._active_gauges.items()):
-            if publisher == service:
-                gauge.set(math.nan, attrs)
-                del self._active_gauges[key]
+        with self._series_lock:
+            for key, (publisher, gauge, attrs) in tuple(self._active_gauges.items()):
+                if publisher == service:
+                    gauge.remove(attrs)
+                    del self._active_gauges[key]
 
     def _extract_serial(self, service: str) -> str:
         """Extract device serial from service name."""
@@ -292,7 +353,28 @@ def _phase_from_path(path: str) -> str:
 
 def _is_phase_power(path_lower: str, section: str) -> bool:
     """Match per-phase watt paths like /Ac/Grid/L1/Power."""
-    return path_lower.startswith(f"/ac/{section}/") and path_lower.endswith("/power")
+    return path_lower.startswith(f"/ac/{section}/") and path_lower.endswith(POWER_SUFFIX)
+
+
+def _is_pv_power(service: str, path_lower: str) -> bool:
+    """Recognize aggregate, charger and PV-inverter power paths."""
+    return path_lower in ("/dc/pv/power", "/yield/power") or (
+        path_lower == "/ac/power" and ".pvinverter." in service
+    )
+
+
+def _is_grid_power(path_lower: str) -> bool:
+    """Recognize aggregate and per-phase grid power paths."""
+    return path_lower == "/ac/grid/power" or _is_phase_power(path_lower, "grid")
+
+
+def _is_loads_power(path_lower: str) -> bool:
+    """Recognize aggregate and per-phase AC consumption paths."""
+    return (
+        path_lower in ("/ac/loads/power",)
+        or _is_phase_power(path_lower, "loads")
+        or (path_lower.startswith("/ac/consumption/") and path_lower.endswith(POWER_SUFFIX))
+    )
 
 
 def update_prometheus_from_dbus(
@@ -308,32 +390,26 @@ def update_prometheus_from_dbus(
         _set_prometheus_gauge(service, battery_soc, value, serial=serial)
     elif path_lower == "/dc/0/power":
         _set_prometheus_gauge(service, battery_power, value, serial=serial)
-    elif path_lower in ("/dc/pv/power", "/yield/power") or (
-        path_lower == "/ac/power" and ".pvinverter." in service
-    ):
+    elif _is_pv_power(service, path_lower):
         # system aggregates PV as /Dc/Pv/Power; solarcharger emits /Yield/Power;
         # dbus-pvinverter services (dbus-tasmota-pv) report PV as /Ac/Power
         _set_prometheus_gauge(service, pv_power, value, serial=serial)
-    elif path_lower == "/ac/grid/power" or _is_phase_power(path_lower, "grid"):
+    elif _is_grid_power(path_lower):
         # Venus OS emits per-phase paths (/Ac/Grid/L1/Power); aggregate has no phase
         _set_prometheus_gauge(
             service, grid_power, value, serial=serial, phase=_phase_from_path(path)
         )
-    elif (
-        path_lower in ("/ac/loads/power",)
-        or _is_phase_power(path_lower, "loads")
-        or (path_lower.startswith("/ac/consumption/") and path_lower.endswith("/power"))
-    ):
+    elif _is_loads_power(path_lower):
         # Per-phase consumption (/Ac/Consumption/L1/Power) or legacy /Ac/Loads/*
         _set_prometheus_gauge(service, ac_loads, value, serial=serial, phase=_phase_from_path(path))
     elif path_lower == "/state":
         _set_prometheus_gauge(service, inverter_state, value, serial=serial)
-    elif path_lower.startswith("/dc/0/voltages/cell"):
-        cell = path_lower.replace("/dc/0/voltages/cell", "")
+    elif path_lower.startswith(CELL_VOLTAGE_SUFFIX):
+        cell = path_lower.replace(CELL_VOLTAGE_SUFFIX, "")
         if cell.isdigit():
             _set_prometheus_gauge(service, cell_voltages, value, serial=serial, cell=cell)
-    elif path_lower.startswith("/temperatures/cell"):
-        cell = path_lower.replace("/temperatures/cell", "")
+    elif path_lower.startswith(CELL_TEMPERATURE_SUFFIX):
+        cell = path_lower.replace(CELL_TEMPERATURE_SUFFIX, "")
         if cell.isdigit():
             _set_prometheus_gauge(service, cell_temperature, value, serial=serial, cell=cell)
 

@@ -1,35 +1,31 @@
-# Venus OS Observability - Docker
-
-# Build stage
-FROM python:3.11-slim AS builder
-
+# Ubuntu 24.04 supplies Python 3.12 and matching native D-Bus/GI bindings.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-RUN pip install --no-cache-dir --only-binary :all: uv==0.11.31
-
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY .github/requirements-release-build.txt .github/requirements-runtime.txt ./.github/
+RUN python3 -m venv /opt/build-venv \
+    && /opt/build-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r .github/requirements-release-build.txt \
+    && /opt/build-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/wheels . \
+    && python3 -m venv --system-site-packages /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r .github/requirements-runtime.txt \
+    && /opt/venv/bin/pip install --no-cache-dir --no-deps --no-index /tmp/wheels/*.whl
 
-RUN uv pip install --system --no-cache --only-binary :all: -e .
-
-# Runtime stage
-FROM python:3.11-slim
-
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-dbus python3-gi ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /app
-
-# Copy installed packages
-COPY --from=builder /usr/local/lib/python3.11 /usr/local/lib/python3.11
-COPY --from=builder /usr/local/bin /usr/local/bin
-
-# Non-root user
 RUN groupadd -r appuser && useradd -r -g appuser appuser
 USER appuser
-
-# Health check
+# Validate native ABI compatibility without connecting to the host bus.
+RUN python -c 'import dbus; from gi.repository import GLib; import venus_observability'
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-  CMD curl -f http://localhost:9090/metrics || exit 1
-
-# Expose Prometheus metrics port
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9090/metrics', timeout=5).close()" || exit 1
 EXPOSE 9090
-
-# Entry point
 ENTRYPOINT ["python", "-m", "venus_observability"]

@@ -2,24 +2,54 @@ name: Docker
 
 on:
   workflow_call:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
     permissions:
       contents: read
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
           tags: ghcr.io/victron-venus/venus-os-observability:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build and smoke test the alert bridge image
+        run: |
+          docker build --tag venus-alert-bridge:ci alert-mqtt-bridge
+          expected_paho="$(awk -F'==' '$1 == "paho-mqtt" { split($2, fields, /[[:space:]]/); print fields[1] }' alert-mqtt-bridge/requirements.txt)"
+          [[ "$expected_paho" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          docker run --rm -i --network none --env "EXPECTED_PAHO_VERSION=$expected_paho" --entrypoint python venus-alert-bridge:ci - <<'PY'
+          import os
+          import sys
+          from importlib.metadata import version
+          import paho.mqtt.client as mqtt
+          import relay
+          from cryptography import x509
+
+          assert sys.version_info[:2] == (3, 15)
+          assert version("paho-mqtt") == os.environ["EXPECTED_PAHO_VERSION"]
+          assert relay.client.callback_api_version == mqtt.CallbackAPIVersion.VERSION1
+          relay.client.on_connect(relay.client, None, {}, 0)
+          assert relay._connect_event.is_set()
+          relay.client.on_disconnect(relay.client, None, 0)
+          assert not relay._connect_event.is_set()
+          relay.client.on_connect(relay.client, None, {}, 3)
+          assert not relay._connect_event.is_set()
+          relay.verified_context()
+          print("Python 3.15, Paho callbacks and TLS dependencies verified offline")
+          PY
+    timeout-minutes: 30
