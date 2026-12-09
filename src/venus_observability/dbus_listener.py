@@ -23,7 +23,7 @@ from .correlation import (
     extract_correlation_id_from_headers,
     get_correlation_id,
 )
-from .dbus_owners import ServiceOwnerTracker
+from .dbus_owners import BUS_ITEM_INTERFACE, ServiceOwnerTracker
 from .metrics import VictronMetrics, invalidate_prometheus_service, update_prometheus_from_dbus
 
 # Initialize D-Bus main loop
@@ -31,6 +31,8 @@ DBusGMainLoop(set_as_default=True)
 
 # Common D-Bus paths used across multiple service types
 DC_VOLTAGE_PATH = "/Dc/0/Voltage"
+STOP_TIMEOUT_SECONDS = 5.0
+STOP_POLL_SECONDS = 0.05
 
 
 class DBusSignalListener:
@@ -48,10 +50,15 @@ class DBusSignalListener:
         self.logger = logging.getLogger(__name__)
         self._main_loop: GLib.MainLoop | None = None
         self._loop_thread: threading.Thread | None = None
-        self._subscriptions: set[tuple[str, str]] = set()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_requested = False
+        self._subscriptions: set[tuple[str, str, str]] = set()
+        self._global_subscription = False
         self._match_rules: list[str] = []
         self._filter_registered = False
-        self._owners = ServiceOwnerTracker(self.bus, self._process_values, self._invalidate_service)
+        self._owners = ServiceOwnerTracker(
+            self.bus, self._process_values, self._invalidate_service, self._select_service
+        )
 
     def _invalidate_service(self, service: str) -> None:
         self.metrics.invalidate_service(service)
@@ -70,6 +77,8 @@ class DBusSignalListener:
         with a dict of absolute item paths, so one global match rule covers
         every service (per-path rules never match).
         """
+        if self._global_subscription:
+            return
         try:
             match_rule = (
                 "type='signal',interface='com.victronenergy.BusItem',member='ItemsChanged',path='/'"
@@ -77,6 +86,7 @@ class DBusSignalListener:
             self.bus.add_match_string(match_rule)
             self._install_filter()
             self._match_rules.append(match_rule)
+            self._global_subscription = True
             self.logger.info("Subscribed to Victron ItemsChanged signals")
         except dbus.DBusException as e:
             self.logger.warning("Failed to subscribe to Victron signals: %s", e)
@@ -85,10 +95,10 @@ class DBusSignalListener:
         self,
         service: str,
         path: str,
-        interface: str = "com.victronenergy.BusItem",
+        interface: str = BUS_ITEM_INTERFACE,
     ) -> None:
-        """Subscribe to D-Bus signals for a service/path."""
-        key = (service, path)
+        """Receive root batches, selecting this service/interface's exact item path."""
+        key = (service, interface, path)
         if key in self._subscriptions:
             return
 
@@ -96,14 +106,15 @@ class DBusSignalListener:
             match_rule = (
                 f"type='signal',"
                 f"sender='{service}',"
-                f"path='{path}',"
+                "path='/',"
                 f"interface='{interface}',"
                 f"member='ItemsChanged'"
             )
-            self.bus.add_match_string(match_rule)
-            self._install_filter()
+            if match_rule not in self._match_rules:
+                self.bus.add_match_string(match_rule)
+                self._install_filter()
+                self._match_rules.append(match_rule)
             self._subscriptions.add(key)
-            self._match_rules.append(match_rule)
             self.logger.debug("Subscribed to %s%s", service, path)
         except dbus.DBusException as e:
             self.logger.warning("Failed to subscribe to %s%s: %s", service, path, e)
@@ -126,10 +137,20 @@ class DBusSignalListener:
 
     def _message_filter(self, bus: dbus.Bus, message: dbus.Message) -> None:
         """Handle incoming D-Bus signal messages."""
-        if message.get_member() != "ItemsChanged":
+        if (
+            message.get_type() != 4  # D-Bus SIGNAL, not a method on a shared connection
+            or message.get_member() != "ItemsChanged"
+            or message.get_path() != "/"
+        ):
             return
 
         try:
+            interface = str(message.get_interface() or "")
+            if not (
+                (self._global_subscription and interface == BUS_ITEM_INTERFACE)
+                or any(selected == interface for _, selected, _ in self._subscriptions)
+            ):
+                return
             raw_sender = str(message.get_sender() or "")
             args = message.get_args_list()
 
@@ -143,15 +164,34 @@ class DBusSignalListener:
             headers = self._extract_headers_from_message(message)
             correlation_id = extract_correlation_id_from_headers(headers)
 
-            self._owners.submit(raw_sender, dict(changed), correlation_id)
+            self._owners.submit(raw_sender, dict(changed), correlation_id, interface)
 
         except Exception as e:
             self.logger.error("Error processing D-Bus signal: %s", e)
 
+    def _select_service(self, names: set[str], interface: str) -> str | None:
+        """Keep the stable global identity, or choose an explicitly subscribed alias."""
+        if self._global_subscription and interface == BUS_ITEM_INTERFACE:
+            return min(names) if names else None
+        selected = {
+            service
+            for service, selected_interface, _ in self._subscriptions
+            if service in names and selected_interface == interface
+        }
+        return min(selected) if selected else None
+
     def _process_values(
-        self, service: str, changed: dict[str, Any], correlation_id: str | None
+        self, service: str, changed: dict[str, Any], correlation_id: str | None, interface: str
     ) -> None:
-        """Process immediate or replayed values under one stable service identity."""
+        """Select immediate or replayed values under one stable service identity."""
+        if not (self._global_subscription and interface == BUS_ITEM_INTERFACE):
+            changed = {
+                str(path): value
+                for path, value in changed.items()
+                if (service, interface, str(path)) in self._subscriptions
+            }
+        if not changed:
+            return
         try:
             with self._trace_signal(service, "/", changed, correlation_id) as span:
                 for key, value in changed.items():
@@ -220,44 +260,100 @@ class DBusSignalListener:
         span.set_attribute("dbus.processing_latency_ms", latency_ms)
 
     def start(self) -> None:
-        """Start the D-Bus event loop in a background thread."""
+        """Start one owned background thread; a stopped listener cannot restart."""
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
+        if self._stop_requested:
+            raise RuntimeError("D-Bus listener has been stopped")
+        if self._loop_thread is not None:
+            raise RuntimeError("D-Bus listener is already started")
         self.logger.info("Starting D-Bus event loop")
-        self._loop_thread = threading.Thread(
-            target=self._run_loop, name="dbus-mainloop", daemon=True
-        )
-        self._loop_thread.start()
+        thread = threading.Thread(target=self._run_loop, name="dbus-mainloop", daemon=True)
+        self._loop_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            self._loop_thread = None
+            raise
 
     def _run_loop(self) -> None:
         """Create and run the GLib main loop (must own its thread)."""
-        self._main_loop = GLib.MainLoop()
         try:
-            self._main_loop.run()
+            with self._lifecycle_lock:
+                if self._stop_requested:
+                    return
+            loop = GLib.MainLoop()
+            with self._lifecycle_lock:
+                self._main_loop = loop
+                if self._stop_requested:
+                    return
+            loop.run()
         except KeyboardInterrupt:
             self.logger.info("D-Bus event loop stopped")
+        finally:
+            with self._lifecycle_lock:
+                self._main_loop = None
 
     def run(self) -> None:
-        """Run the D-Bus event loop (blocking)."""
-        if not self._main_loop:
-            self.start()
-        assert self._main_loop is not None
+        """Start or await the owned worker, without running GLib on a second thread."""
+        with self._lifecycle_lock:
+            if self._loop_thread is None:
+                self._start_locked()
+            thread = self._loop_thread
+        assert thread is not None
+        if thread is threading.current_thread():
+            raise RuntimeError("D-Bus worker cannot wait for itself")
         try:
-            self._main_loop.run()
+            thread.join()
         except KeyboardInterrupt:
-            self.logger.info("D-Bus event loop stopped")
+            self.stop()
 
     def stop(self) -> None:
-        """Stop the D-Bus event loop."""
-        self.logger.info("Stopping D-Bus event loop")
-        self._owners.stop()
-        if self._main_loop and self._main_loop.is_running():
-            self._main_loop.quit()
+        """Request termination and wait at most five seconds outside the worker.
 
+        Calls from a GLib callback only request exit: that thread cannot join
+        itself. A timeout retains the thread handle so a later stop can join it.
+        """
+        self.logger.info("Stopping D-Bus event loop")
+        with self._lifecycle_lock:
+            cleanup_required = not self._stop_requested
+            self._stop_requested = True
+            thread = self._loop_thread
+        try:
+            self._stop_loop(thread)
+        finally:
+            if cleanup_required:
+                self._remove_subscriptions()
+
+    def _stop_loop(self, thread: threading.Thread | None) -> None:
+        deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
+        while True:
+            with self._lifecycle_lock:
+                loop = self._main_loop
+            if loop is not None and loop.is_running():
+                loop.quit()
+            if thread is None or thread is threading.current_thread():
+                return
+            # GLib ignores quit before run starts. Repeat the request while
+            # joining to cover that transition without holding a lifecycle lock
+            # across GLib calls or waiting indefinitely for its constructor.
+            thread.join(max(0, min(STOP_POLL_SECONDS, deadline - time.monotonic())))
+            if not thread.is_alive():
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("D-Bus event loop did not stop within five seconds")
+
+    def _remove_subscriptions(self) -> None:
+        self._owners.stop()
         # Remove match rules
         for rule in self._match_rules:
             with suppress(dbus.DBusException):
                 self.bus.remove_match_string(rule)
         self._match_rules.clear()
         self._subscriptions.clear()
+        self._global_subscription = False
         if self._filter_registered:
             self.bus.remove_message_filter(self._message_filter)
             self._filter_registered = False
@@ -319,18 +415,22 @@ class VictronServiceDiscovery:
 
     def _introspect_service(self, service: str) -> list[str]:
         """Introspect a service to find object paths."""
+        import xml.etree.ElementTree as ET  # nosec B405 - bounded text, entities rejected below
+
         paths = []
         try:
             obj = self.bus.get_object(service, "/")
             xml = obj.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
-            import xml.etree.ElementTree as ET
-
-            root = ET.fromstring(xml)
+            if not isinstance(xml, str) or len(xml) > 1024 * 1024 or "<!ENTITY" in xml.upper():
+                return []
+            # ElementTree does not fetch an external DTD. Preserve standard D-Bus
+            # DOCTYPE declarations but reject internal entities before parsing.
+            root = ET.fromstring(xml)  # nosec B314 - bounded text, no entity declarations
             for node in root.findall(".//node"):
                 node_name = node.get("name")
                 if node_name:
                     paths.append(f"/{node_name}")
-        except dbus.DBusException:
+        except (dbus.DBusException, ET.ParseError):
             pass
         return paths
 
@@ -342,7 +442,7 @@ class VictronServiceDiscovery:
         return []
 
 
-async def create_listener(metrics: VictronMetrics) -> DBusSignalListener:
+def create_listener(metrics: VictronMetrics) -> DBusSignalListener:
     """Create and configure a D-Bus listener for known Victron services."""
     listener = DBusSignalListener(metrics)
     discovery = VictronServiceDiscovery(listener.bus)

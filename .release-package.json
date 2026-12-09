@@ -12,7 +12,10 @@
     "uv.lock",
     "config.example.yaml",
     "README.md",
-    "LICENSE"
+    "docs/otlp-transport.md",
+    "LICENSE",
+    ".python-version",
+    "docs/alert-relay-tls.md"
   ],
   "wheel": true
 }

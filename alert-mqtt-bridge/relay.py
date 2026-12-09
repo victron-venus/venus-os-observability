@@ -17,19 +17,21 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import paho.mqtt.client as mqtt
+from tls_policy import open_https, verified_context
 
 MQTT_HOST = os.environ.get("MQTT_HOST", "192.168.160.150")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 NOTIFY_TOPIC = os.environ.get("ALERT_TOPIC", "inverter/notifications")
 STATE_TOPIC = os.environ.get("STATE_TOPIC", "venus/alerts")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8095"))
+MAX_WEBHOOK_BYTES = 1024 * 1024
+MAX_WEBHOOK_ALERTS = 1000
 
 # Optional email fan-out via external SMTP relay (e.g. Brevo :587).
 # Empty SMTP_HOST or SMTP_TO disables the channel.
@@ -80,7 +82,7 @@ def send_email(name: str, level: str, summary: str, value: str) -> None:
     msg.set_content((f"{summary}\n\n{value}" if value else summary) + "\n")
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as s:
-            s.starttls()
+            s.starttls(context=verified_context())
             s.login(SMTP_USER, SMTP_PASS)
             s.send_message(msg)
         log.info("Email sent: %s", name)
@@ -157,7 +159,7 @@ def send_telegram(name: str, level: str, summary: str, value: str) -> None:
     for chat_id in TG_CHAT_IDS:
         data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
         try:
-            with urllib.request.urlopen(url, data=data, timeout=15) as resp:
+            with open_https(url, data=data, timeout=15) as resp:
                 resp.read()
             log.info("Telegram sent to %s: %s", chat_id, name)
         except (OSError, urllib.error.URLError) as e:
@@ -175,15 +177,73 @@ def _banner_fields(
     return channel_level, mqtt_level, summary, human
 
 
+def coalesce_datasource_alerts(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Describe a failed data source once, without claiming its checks failed."""
+    notifications = []
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for alert in alerts:
+        labels = alert.get("labels", {})
+        name = labels.get("alertname", "unknown")
+        if name not in {"DatasourceError", "DatasourceNoData"}:
+            notifications.append(alert)
+            continue
+        key = (name, labels.get("datasource_uid", "unknown"), alert.get("status", "firing"))
+        groups.setdefault(key, []).append(alert)
+    for (name, source, status), affected in groups.items():
+        checks = sorted(
+            {
+                a.get("labels", {}).get("rulename")
+                or a.get("labels", {}).get("__alert_rule_uid__", "unknown check")
+                for a in affected
+            }
+        )
+        errors = sorted(
+            {
+                str(a.get("annotations", {}).get("Error"))
+                for a in affected
+                if a.get("annotations", {}).get("Error")
+            }
+        )
+        if status == "resolved":
+            summary = f"Data source {source}: query problem resolved"
+        else:
+            problem = "query failed" if name == "DatasourceError" else "returned no data"
+            summary = f"Data source {source} {problem}; {len(checks)} checks affected"
+        detail = "Affected checks:\n" + "\n".join(f"- {check}" for check in checks)
+        if status != "resolved" and errors:
+            detail += "\n\nQuery error:\n" + "\n".join(errors)
+        notifications.append(
+            {
+                "labels": {"alertname": name, "datasource_uid": source, "severity": "warning"},
+                "status": status,
+                "annotations": {"summary": summary},
+                "valueString": detail,
+                "fingerprint": f"{name}-{source}",
+                "startsAt": min(a.get("startsAt") or "" for a in affected),
+            }
+        )
+    return notifications
+
+
+def _alert_fields(alert: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Use truthful titles for firing and recovery notifications."""
+    labels = alert.get("labels", {})
+    name = labels.get("alertname", "unknown")
+    summary = alert.get("annotations", {}).get("summary") or name
+    human = human_alert_value(compact_value(alert.get("valueString", "")))
+    status = alert.get("status", "firing")
+    if status == "resolved":
+        summary = f"Resolved: {summary}"
+    return _banner_fields(status, labels.get("severity", "warning"), summary, human)
+
+
 def _publish_one_alert(alert: dict[str, Any]) -> None:
-    """Publish one Grafana alert to MQTT (+ optional email/Telegram)."""
+    """Publish a notification to MQTT; external channels get one group digest."""
     labels = alert.get("labels", {})
     name = labels.get("alertname", "unknown")
     status = alert.get("status", "firing")
-    summary = alert.get("annotations", {}).get("summary") or name
-    human = human_alert_value(compact_value(alert.get("valueString", "")))
-    severity = labels.get("severity", "warning")
-    channel_level, mqtt_level, title, body = _banner_fields(status, severity, summary, human)
+    _, mqtt_level, title, body = _alert_fields(alert)
+    identity = alert.get("fingerprint") or name
 
     # ponytail: fire-and-forget publish; alerts missed while broker is down
     # are acceptable because rules keep firing state visible in Grafana UI.
@@ -192,7 +252,7 @@ def _publish_one_alert(alert: dict[str, Any]) -> None:
         NOTIFY_TOPIC,
         json.dumps(
             {
-                "id": f"grafana-{name}-{status}",
+                "id": f"grafana-{identity}-{status}",
                 "level": mqtt_level,
                 "title": title,
                 "body": body,
@@ -201,17 +261,66 @@ def _publish_one_alert(alert: dict[str, Any]) -> None:
             }
         ),
     )
+
+
+def _send_digest(alerts: list[dict[str, Any]]) -> None:
+    """Preserve Grafana grouping across email and Telegram, including mixed states."""
+    if not alerts:
+        return
+    fields = [_alert_fields(alert) for alert in alerts]
+    if len(fields) == 1:
+        level, _, summary, body = fields[0]
+    else:
+        level = next(
+            candidate
+            for candidate in ("critical", "warning", "info")
+            if any(field[0] == candidate for field in fields)
+        )
+        firing = sum(a.get("status", "firing") != "resolved" for a in alerts)
+        summary = f"{firing} active, {len(alerts) - firing} resolved monitoring notifications"
+        body = "\n\n".join(f"{title}\n{detail}".strip() for _, _, title, detail in fields)
+    name = alerts[0].get("labels", {}).get("alertname", "unknown")
     if SMTP_HOST and SMTP_TO:
-        send_email(name, channel_level, summary, human)
+        send_email(name, level, summary, body)
     if TG_BOT_TOKEN and TG_CHAT_IDS:
-        send_telegram(name, channel_level, summary, human)
+        # Telegram rejects messages over 4096 characters; keep one digest.
+        send_telegram(name, level, summary, body[:3500])
+
+
+def _validate_payload(payload: object) -> dict[str, Any]:
+    """Validate the entire batch before any notification side effect."""
+    if not isinstance(payload, dict):
+        raise ValueError("Webhook must be a JSON object")
+    if "status" in payload and payload["status"] not in ("firing", "resolved"):
+        raise ValueError("Invalid webhook status")
+    alerts = payload.get("alerts", [])
+    if not isinstance(alerts, list) or len(alerts) > MAX_WEBHOOK_ALERTS:
+        raise ValueError("Webhook alerts must be an array of at most 1000 objects")
+    for alert in alerts:
+        if not isinstance(alert, dict):
+            raise ValueError("Each alert must be an object")
+        for field in ("labels", "annotations"):
+            mapping = alert.get(field, {})
+            if not isinstance(mapping, dict) or not all(
+                isinstance(key, str) and isinstance(value, str) for key, value in mapping.items()
+            ):
+                raise ValueError("Alert labels and annotations must contain strings")
+        for field in ("status", "fingerprint", "startsAt", "valueString"):
+            if field in alert and not isinstance(alert[field], str):
+                raise ValueError("Invalid alert text field")
+        if alert.get("status", "firing") not in ("firing", "resolved"):
+            raise ValueError("Invalid alert status")
+    return payload
 
 
 def publish_alerts(payload: dict[str, Any]) -> int:
     """Map a Grafana webhook payload to MQTT notifications. Returns count."""
-    alerts = payload.get("alerts") or []
+    payload = _validate_payload(payload)
+    received = payload.get("alerts") or []
+    alerts = coalesce_datasource_alerts(received)
     for alert in alerts:
         _publish_one_alert(alert)
+    _send_digest(alerts)
 
     # Retained snapshot of current alert states for late subscribers.
     snapshot = [
@@ -227,26 +336,54 @@ def publish_alerts(payload: dict[str, Any]) -> int:
     client.publish(
         STATE_TOPIC, json.dumps({"updated": time.time(), "alerts": snapshot}), retain=True
     )
-    return len(alerts)
+    return len(received)
 
 
 class Handler(BaseHTTPRequestHandler):
     """HTTP endpoints for Grafana webhooks and liveness checks."""
+
+    timeout = 10
 
     def do_POST(self) -> None:  # pylint: disable=invalid-name  # noqa: N802
         """Accept a Grafana webhook payload on /grafana."""
         if self.path != "/grafana":
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length", 0))
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+            self.send_error(400, "A single Content-Length is required")
+            return
+        raw_length = lengths[0]
+        if not raw_length.isascii() or not raw_length.isdecimal():
+            self.send_error(400, "Invalid Content-Length")
+            return
+        # Check textual size before conversion, including Python's integer limit.
+        if len(raw_length) > 7 or int(raw_length) > MAX_WEBHOOK_BYTES:
+            self.send_error(413, "Webhook exceeds 1 MiB")
+            return
+        length = int(raw_length)
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            n = publish_alerts(payload)
-            log.info("Webhook: %d alert(s), status=%s", n, payload.get("status"))
-            self.send_response(200)
-        except (ValueError, KeyError) as e:
-            log.error("Bad webhook payload: %s", e)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError("Incomplete webhook")
+            payload = _validate_payload(json.loads(body or b"{}"))
+        except TimeoutError:
+            self.send_error(408, "Webhook read timed out")
+            return
+        except (ValueError, RecursionError):
+            # Parser exceptions can contain untrusted data; keep diagnostics generic.
+            log.warning("Rejected malformed webhook payload")
             self.send_response(400)
+            self.end_headers()
+            return
+        try:
+            n = publish_alerts(payload)
+        except (ValueError, RecursionError):
+            log.error("Notification dispatch failed")
+            self.send_error(500, "Notification dispatch failed")
+            return
+        log.info("Webhook: %d alert(s), status=%s", n, payload.get("status"))
+        self.send_response(200)
         self.end_headers()
 
     def do_GET(self) -> None:  # pylint: disable=invalid-name  # noqa: N802

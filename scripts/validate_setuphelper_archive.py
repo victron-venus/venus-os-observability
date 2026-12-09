@@ -5,10 +5,12 @@ import re
 import sys
 import tarfile
 import tomllib
+from datetime import datetime
 from pathlib import PurePosixPath
 
 PREFIX = "venus-os-observability"
 REQUIRED = {
+    ".python-version",
     "version",
     "setup",
     "update.sh",
@@ -18,12 +20,15 @@ REQUIRED = {
     "setup.py",
     "config.example.yaml",
     "README.md",
+    "docs/alert-relay-tls.md",
+    "docs/otlp-transport.md",
     "LICENSE",
     "src/venus_observability/__init__.py",
     "src/venus_observability/__main__.py",
     "src/venus_observability/dbus_listener.py",
     "src/venus_observability/dbus_owners.py",
     "src/venus_observability/metrics.py",
+    "src/venus_observability/otlp.py",
     "src/venus_observability/correlation.py",
     "src/venus_observability/py.typed",
     "services/venus-os-observability/run",
@@ -35,6 +40,32 @@ EXECUTABLES = {
     "services/venus-os-observability/run",
     "services/venus-os-observability/log/run",
 }
+
+
+def expected_python_version(version: str) -> str:
+    """Map supported SetupHelper candidate identities to their PEP 440 companion."""
+    base = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    if re.fullmatch(base, version, re.ASCII):
+        return version
+    beta = re.fullmatch(rf"({base})-beta\.([1-9][0-9]*)", version, re.ASCII)
+    if beta:
+        return f"{beta.group(1)}b{beta.group(2)}"
+    nightly = re.fullmatch(
+        rf"({base})-nightly\.([0-9]{{14}})\.([1-9][0-9]*)\.([1-9][0-9]*)",
+        version,
+        re.ASCII,
+    )
+    if nightly:
+        try:
+            datetime.strptime(nightly.group(2), "%Y%m%d%H%M%S")
+        except ValueError:
+            pass
+        else:
+            attempt = int(nightly.group(4))
+            number = int(nightly.group(3)) * 1_000_000 + attempt
+            if attempt < 1_000_000 and number <= 2**64 - 2:
+                return f"{nightly.group(1)}.dev{number}"
+    raise ValueError("Unsupported SetupHelper release version")
 
 
 def validate_archive(path: str) -> None:
@@ -59,8 +90,7 @@ def validate_archive(path: str) -> None:
         if missing := REQUIRED - contents.keys():
             raise ValueError(f"Missing runtime files: {sorted(missing)}")
         version = contents["version"].decode().strip()
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-            raise ValueError("Expected a numeric patch release version")
+        python_version = expected_python_version(version)
         metadata = tomllib.loads(contents["pyproject.toml"].decode())
         module = ast.parse(contents["src/venus_observability/__init__.py"])
         versions = [
@@ -72,7 +102,9 @@ def validate_archive(path: str) -> None:
                 for target in node.targets
             )
         ]
-        if metadata["project"]["version"] != version or versions != [version]:
+        if metadata["project"]["version"] != python_version or versions != [
+            python_version
+        ]:
             raise ValueError("Package, Python and SetupHelper versions differ")
 
 
