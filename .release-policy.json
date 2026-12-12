@@ -111,7 +111,7 @@
   "release_notes": "CHANGELOG.md",
   "toolkit_revision": "2b680c5f7d42780049ee38af90c0e955b6fe0f45",
   "fuzzing": {
-    "toolkit_ref": "2b680c5f7d42780049ee38af90c0e955b6fe0f45"
+    "toolkit_ref": "680026efc3cdc7368c03892479f60c3afdca9ac8"
   },
   "change_scope": {
     "documentation_paths": [
