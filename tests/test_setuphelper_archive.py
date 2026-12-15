@@ -161,7 +161,6 @@ def test_frozen_candidate_package_excludes_internal_receipts(
         [
             sys.executable,
             str(source / "scripts/apply_release_plan.py"),
-            
             "--root",
             str(source),
             "--plan",
