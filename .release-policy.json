@@ -102,16 +102,16 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "fb3079095ed6bd29b80a24247c3aca898e0325ba",
+    "toolkit_revision": "938ad18533c38edf4022df4bff027d8ec09f9f83",
     "required_build_receipts": [
       "release-inputs-package.json"
     ]
   },
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "fb3079095ed6bd29b80a24247c3aca898e0325ba",
+  "toolkit_revision": "938ad18533c38edf4022df4bff027d8ec09f9f83",
   "fuzzing": {
-    "toolkit_ref": "fb3079095ed6bd29b80a24247c3aca898e0325ba"
+    "toolkit_ref": "938ad18533c38edf4022df4bff027d8ec09f9f83"
   },
   "change_scope": {
     "documentation_paths": [
