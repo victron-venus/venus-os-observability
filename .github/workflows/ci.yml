@@ -9,7 +9,7 @@ permissions:
 jobs:
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@16fa162d45e3aabd4dc8b2be1a0b968d35ee9b51 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@f54b96a99c159abe7f52046176bf6e3f8e6bf29d # main
     with:
       python-version: '3.12.13'
       use-uv-lock: true
