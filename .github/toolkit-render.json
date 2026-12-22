@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "venus-os-ci-toolkit/scripts/install_release.py",
-  "revision": "9b25982f1a5ce8f9e99efa08d28ac5f276a47036",
+  "revision": "d6d5841373dd68d73c99c93dd5d8155fa95b2618",
   "channel": "stable",
   "files": {
     ".github/gh/LICENSE": "6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f",
@@ -46,7 +46,7 @@
     ".github/requirements-workflow-contracts.txt": "e703144716a72ea91b993b49f9741535dab4c90ee55a69009852da4f70477506",
     ".github/workflow-tests/test_workflow_yaml_contracts.py": "1bf3e07f705fb07d9ec83b1050da4b24f80866e9ec0b770cc7c0c73249346f60",
     ".github/workflows/quality-gate.yml": "f572c63e019f885f67b041d1fb420713388952016f9ef8a8e35300fc223e82ad",
-    ".github/workflows/release-pipeline.yml": "098460bfc3842f67d215e6d0f9c3a567fb16d5042c830060dc3c71754735b1a5",
+    ".github/workflows/release-pipeline.yml": "e4bcf4b6ef52d9e4c76c79fcc6cae1e58e51e7f31ae6e0e6f59f89ddd253be6c",
     ".github/workflows/toolkit-drift.yml": "61cf33974b49e4890583695393371ab90285fa5073e45d8dd4bf12688336f8d9",
     ".sonarcloud.properties": "ec7ac3e42744b219d4014ecca039435f90a2a80c9d48c2215e0820332fc009be",
     "RELEASING.md": "c11964d890f484f2c4e49f9fb0272d0d4a6656986a402a727e42e63fb15b2327",
